@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Kickコメントスクロール（新規版）
 // @namespace    masamasa1029.kick-comment-scroll-new
-// @version      0.1.9
+// @version      0.1.10
 // @description  Kick のライブチャットをニコニコ風に動画上へ流す（Canvas 描画）。既存版とは別に一から作り直した実験版。
 // @author       masamasa1029
 // @match        https://kick.com/*
@@ -39,7 +39,7 @@ const DEFAULT_SETTINGS = {
   canvasMaxWidth: 1920, // Canvas 最大幅 (0 = 無制限)
   laneCount: "", // レーン数 (空欄 = 自動)。数値が入ればその値を使う
   laneMode: "top", // レーン配置モード: "top" = 上から優先 / "spread" = 均等にばらける
-  overflowMode: "wait", // レーンが埋まっているとき: "wait" = 空くまで待つ / "overlap" = 重ねて流す
+  overflowMode: "wait", // レーンが埋まっているとき: "wait" = 空くまで待つ / "overlap" = 重ねて流す / "drop" = 捨てる
   showImages: true, // 画像 (エモート) を表示
   animateStamps: true, // 動くスタンプを動かす
 };
@@ -523,7 +523,11 @@ function canPlaceInLane(laneLastComment, newComment) {
   return catchUpSec > exitSec;
 }
 
-/** 待ち行列の先頭から、置けるコメントをレーンへ出す */
+/**
+ * 待ち行列の先頭から、置けるコメントをレーンへ出す。
+ * overflowMode が "drop" のときは、置けない先頭コメントを
+ * 空きが出るまで待たせず、その場で捨てて次へ進む。
+ */
 function placePendingComments() {
   const laneCount = effectiveLaneCount();
   const laneLastComments = new Array(laneCount).fill(null);
@@ -539,7 +543,13 @@ function placePendingComments() {
     comment.speedPerSec =
       (state.canvasCssWidth + comment.width) / settings.durationSec;
     const laneIndex = chooseLane(laneLastComments, comment);
-    if (laneIndex < 0) break;
+    if (laneIndex < 0) {
+      if (settings.overflowMode !== "drop") break;
+      // 「捨てる」: 待ち行列から外して間引く (上限あふれ時と同じ後始末)
+      state.pendingComments.shift();
+      releaseCommentAnimations(comment);
+      continue;
+    }
     comment.laneIndex = laneIndex;
     comment.positionX = state.canvasCssWidth;
     laneLastComments[laneIndex] = comment;
@@ -1106,6 +1116,7 @@ const SETTING_FIELDS = [
     options: [
       { value: "wait", label: "空くまで待つ" },
       { value: "overlap", label: "重ねて流す" },
+      { value: "drop", label: "捨てる" },
     ],
   },
   { key: "showImages", label: "画像 (エモート) を表示", type: "checkbox" },
@@ -1232,7 +1243,11 @@ function readSettingsForm() {
   if (settings.laneMode !== "top" && settings.laneMode !== "spread") {
     settings.laneMode = DEFAULT_SETTINGS.laneMode;
   }
-  if (settings.overflowMode !== "wait" && settings.overflowMode !== "overlap") {
+  if (
+    settings.overflowMode !== "wait" &&
+    settings.overflowMode !== "overlap" &&
+    settings.overflowMode !== "drop"
+  ) {
     settings.overflowMode = DEFAULT_SETTINGS.overflowMode;
   }
   settings.fontFamily =
