@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Kickコメントスクロール（新規版）
 // @namespace    masamasa1029.kick-comment-scroll-new
-// @version      0.1.10
+// @version      0.1.11
 // @description  Kick のライブチャットをニコニコ風に動画上へ流す（Canvas 描画）。既存版とは別に一から作り直した実験版。
 // @author       masamasa1029
 // @match        https://kick.com/*
@@ -40,6 +40,7 @@ const DEFAULT_SETTINGS = {
   laneCount: "", // レーン数 (空欄 = 自動)。数値が入ればその値を使う
   laneMode: "top", // レーン配置モード: "top" = 上から優先 / "spread" = 均等にばらける
   overflowMode: "wait", // レーンが埋まっているとき: "wait" = 空くまで待つ / "overlap" = 重ねて流す / "drop" = 捨てる
+  overflowGraceSec: 2, // "overlap" / "drop" で、処分する前に空きを待つ猶予 (秒)
   showImages: true, // 画像 (エモート) を表示
   animateStamps: true, // 動くスタンプを動かす
 };
@@ -372,6 +373,7 @@ function createComment(segments) {
     positionX: 0, // 左端の現在位置 (CSS px)
     speedPerSec: 0, // 移動速度 (px/秒)
     laneIndex: -1,
+    queuedAt: performance.now(), // 待ち行列に入った時刻 (猶予の判定用)
   };
   for (const segment of segments) {
     if (segment.type === "image") comment.usesImages.add(segment.src);
@@ -525,8 +527,9 @@ function canPlaceInLane(laneLastComment, newComment) {
 
 /**
  * 待ち行列の先頭から、置けるコメントをレーンへ出す。
- * overflowMode が "drop" のときは、置けない先頭コメントを
- * 空きが出るまで待たせず、その場で捨てて次へ進む。
+ * overflowMode が "wait" のときは空くまで待ち続ける。"drop" /
+ * "overlap" のときは overflowGraceSec の猶予だけ待ち、過ぎても
+ * 置けない先頭コメントを捨てる／重ねて出す。
  */
 function placePendingComments() {
   const laneCount = effectiveLaneCount();
@@ -536,15 +539,22 @@ function placePendingComments() {
       laneLastComments[comment.laneIndex] = comment;
     }
   }
+  const now = performance.now();
+  const graceMillis = settings.overflowGraceSec * 1000;
 
   while (state.pendingComments.length > 0) {
     const comment = state.pendingComments[0];
     if (!comment.sprite) break; // スプライトが出来るまで後ろも待つ (順番を保つ)
     comment.speedPerSec =
       (state.canvasCssWidth + comment.width) / settings.durationSec;
-    const laneIndex = chooseLane(laneLastComments, comment);
+    const graceExpired = now - comment.queuedAt >= graceMillis;
+    const laneIndex = chooseLane(
+      laneLastComments,
+      comment,
+      settings.overflowMode === "overlap" && graceExpired,
+    );
     if (laneIndex < 0) {
-      if (settings.overflowMode !== "drop") break;
+      if (settings.overflowMode !== "drop" || !graceExpired) break;
       // 「捨てる」: 待ち行列から外して間引く (上限あふれ時と同じ後始末)
       state.pendingComments.shift();
       releaseCommentAnimations(comment);
@@ -563,10 +573,10 @@ function placePendingComments() {
  * - "top" モード: 上から順に探して最初に置けたレーン
  * - "spread" モード: 置けるレーンの中で、前のコメントの末尾が
  *   いちばん左にある (＝最も空いている) レーン。空レーンが最優先になる
- * - overflowMode が "overlap" のときは、置けるレーンが無くても
- *   末尾がいちばん左にあるレーンへ重ねて出す (待ち行列に入れない)
+ * - allowOverlap が true のときは、置けるレーンが無くても
+ *   末尾がいちばん左にあるレーンへ重ねて出す
  */
-function chooseLane(laneLastComments, comment) {
+function chooseLane(laneLastComments, comment, allowOverlap) {
   let chosenLane = -1;
   if (settings.laneMode === "spread") {
     let smallestTail = Infinity;
@@ -589,7 +599,7 @@ function chooseLane(laneLastComments, comment) {
       }
     }
   }
-  if (chosenLane >= 0 || settings.overflowMode !== "overlap") {
+  if (chosenLane >= 0 || !allowOverlap) {
     return chosenLane;
   }
   // 「重ねて流す」: 衝突判定を無視して、前のコメントの末尾が
@@ -1119,6 +1129,12 @@ const SETTING_FIELDS = [
       { value: "drop", label: "捨てる" },
     ],
   },
+  {
+    key: "overflowGraceSec",
+    label: "捨てる／重ねるまでの猶予 (秒)",
+    type: "number",
+    step: "0.5",
+  },
   { key: "showImages", label: "画像 (エモート) を表示", type: "checkbox" },
   { key: "animateStamps", label: "動くスタンプを動かす", type: "checkbox" },
 ];
@@ -1258,6 +1274,7 @@ function readSettingsForm() {
   settings.fontSize = Math.min(120, Math.max(8, settings.fontSize));
   settings.opacity = Math.min(1, Math.max(0, settings.opacity));
   settings.durationSec = Math.min(30, Math.max(0.5, settings.durationSec));
+  settings.overflowGraceSec = Math.min(5, Math.max(0, settings.overflowGraceSec));
   settings.outlineWidth = Math.min(20, Math.max(0, settings.outlineWidth));
   settings.imageScale = Math.min(4, Math.max(0.1, settings.imageScale));
   settings.canvasMaxWidth = Math.max(0, settings.canvasMaxWidth);
