@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Kickコメントスクロール（新規版）
 // @namespace    masamasa1029.kick-comment-scroll-new
-// @version      0.1.11
+// @version      0.1.12
 // @description  Kick のライブチャットをニコニコ風に動画上へ流す（Canvas 描画）。既存版とは別に一から作り直した実験版。
 // @author       masamasa1029
 // @match        https://kick.com/*
@@ -962,20 +962,60 @@ function observeChat() {
 // ---------------------------------------------------------------------------
 
 /**
+ * 動画要素が実際に見える状態かどうかを判定する。
+ * Kick のプレイヤーには、透明なオーバーレイ層 (opacity: 0) の中にも
+ * 動画要素が置かれている。ウィンドウ幅によってはそちらが本命より
+ * 大きくなるため、面積だけで選ぶと透明な層に Canvas を付けてしまい、
+ * コメントが描かれていても見えなくなる (2026-12-18 実測)。
+ * 祖先までたどって、非表示・透明な層の中の動画を除外する。
+ */
+function isVideoVisible(videoElement) {
+  let element = videoElement;
+  while (element && element !== document.body) {
+    const style = getComputedStyle(element);
+    if (
+      style.display === "none" ||
+      style.visibility === "hidden" ||
+      Number.parseFloat(style.opacity) === 0
+    ) {
+      return false;
+    }
+    element = element.parentElement;
+  }
+  return true;
+}
+
+/**
  * メインの動画要素を探す。
- * ページには小さいプレビュー動画も混ざるので、表示面積が最大のものを本命とする。
+ * ページには小さいプレビュー動画や透明オーバーレイ内の動画も混ざるので、
+ * 見えている動画だけを候補にし、本命の id (video-player) を優先する。
+ * id が無い場合は、映像データを持っている (readyState >= 2) ものを優先し、
+ * その中で表示面積が最大のものを本命とする。
  */
 function findMainVideo() {
-  let best = null;
-  let bestArea = 0;
+  const candidates = [];
   for (const video of document.querySelectorAll("video")) {
-    const area = video.clientWidth * video.clientHeight;
-    if (video.clientWidth >= 200 && area > bestArea) {
-      best = video;
-      bestArea = area;
-    }
+    if (video.clientWidth < 200) continue;
+    if (!isVideoVisible(video)) continue;
+    candidates.push(video);
   }
-  return best;
+  if (candidates.length === 0) return null;
+
+  const byAreaDescending = (first, second) =>
+    second.clientWidth * second.clientHeight -
+    first.clientWidth * first.clientHeight;
+
+  const namedPlayer = candidates
+    .filter((video) => video.id === "video-player")
+    .sort(byAreaDescending);
+  if (namedPlayer.length > 0) return namedPlayer[0];
+
+  const withVideoData = candidates
+    .filter((video) => video.readyState >= 2)
+    .sort(byAreaDescending);
+  if (withVideoData.length > 0) return withVideoData[0];
+
+  return candidates.sort(byAreaDescending)[0];
 }
 
 /** Canvas を動画の親要素へ差し込み、動画の表示位置にぴったり重ねる */
