@@ -2,13 +2,16 @@
 // @name         Kickコメントスクロール（新規版）
 // @namespace    masamasa1029.kick-comment-scroll-new
 // @version      0.1.12
-// @description  Kick のライブチャットをニコニコ風に動画上へ流す（Canvas 描画）。既存版とは別に一から作り直した実験版。
+// @description  Kick のライブチャットをニコニコ風に動画上へ流す（Canvas 描画）。
 // @author       masamasa1029
 // @match        https://kick.com/*
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_registerMenuCommand
 // @run-at       document-idle
+// @license      MIT
+// @updateURL    https://raw.githubusercontent.com/masamasa1029/KickCommentScrollNew/main/KickCommentScrollNew.user.js
+// @downloadURL  https://raw.githubusercontent.com/masamasa1029/KickCommentScrollNew/main/KickCommentScrollNew.user.js
 // @noframes
 // ==/UserScript==
 
