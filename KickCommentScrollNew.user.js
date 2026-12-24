@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Kickコメントスクロール（新規版）
 // @namespace    masamasa1029.kick-comment-scroll-new
-// @version      0.1.12
+// @version      0.1.13
 // @description  Kick のライブチャットをニコニコ風に動画上へ流す（Canvas 描画）。
 // @author       masamasa1029
 // @match        https://kick.com/*
@@ -89,6 +89,7 @@ const state = {
   resizeObserver: null,
   chatRoot: null, // 監視中のチャット欄要素
   chatObserver: null,
+  suppressIngestUntil: 0, // この時刻までは行を取り込まない (履歴の一括描画対策)
   activeComments: [], // 画面を流れている最中のコメント
   pendingComments: [], // レーンの空き待ちコメント
   animationFrameId: 0, // 0 = 描画ループ停止中
@@ -890,8 +891,19 @@ function ingestChatRow(rowElement) {
   // ずらしながら (例: 299 → 298 → 282) 何度も再配達されることを確認済み。
   // 本物の連投は末尾の新規行として届くので、ここには引っかからない。
   const fingerprint = `${usernameOfRow(rowElement)}\n${segmentsSignature(segments)}`;
-  const previousIngest = recentIngestedFingerprints.get(fingerprint);
   const ingestNow = Date.now();
+
+  // チャット一覧の高さを確保した直後は、過去の履歴が一括で描画される。
+  // それらを流さないよう、記録だけして取り込まない (ensureChatListHeight 参照)。
+  if (ingestNow < state.suppressIngestUntil) {
+    recentIngestedFingerprints.set(fingerprint, {
+      dataIndex,
+      lastAt: ingestNow,
+    });
+    return;
+  }
+
+  const previousIngest = recentIngestedFingerprints.get(fingerprint);
   if (
     previousIngest &&
     ingestNow - previousIngest.lastAt <= REDELIVERY_WINDOW_MS &&
@@ -958,6 +970,60 @@ function observeChat() {
     for (const row of rows) ingestChatRow(row);
   });
   state.chatObserver.observe(chatRoot, { childList: true, subtree: true });
+}
+
+/** 高さを確保するときにチャット一覧へ付ける目印属性 */
+const CHAT_FORCED_HEIGHT_ATTRIBUTE = "data-kick-scroll-new-forced-height";
+/** 確保するチャット一覧の高さ (px)。行が十分描画される大きさ */
+const CHAT_FORCED_HEIGHT_PX = 400;
+/** チャット一覧の高さがこれ未満なら「潰れている」とみなす (px) */
+const CHAT_COLLAPSED_HEIGHT_PX = 30;
+/** 親要素の高さがこれ以上に戻ったら確保をやめる (px)。付け外しの往復防止に差を付ける */
+const CHAT_RESTORE_PARENT_HEIGHT_PX = 60;
+/** 高さ確保の直後に履歴の一括描画を流さない時間 (ミリ秒) */
+const CHAT_HISTORY_SUPPRESS_MS = 1500;
+
+/**
+ * チャット一覧の高さが潰れていたら、CSS で高さを確保して行を描画させる。
+ *
+ * 狭くて低いウィンドウではチャットが映像の下に回り、リーダーボードや
+ * 入力欄に場所を取られて一覧 (#chatroom-messages) の高さが 0 になる。
+ * Kick の一覧は仮想リストで、見える高さの分だけ行を描画するため、
+ * 高さ 0 では行が DOM に1件も作られず、コメントが流れてこなくなる
+ * (2026-12-24 実測: 572x349 で rows 0、高さ強制で 23 行復活)。
+ *
+ * margin-bottom の負値で相殺するので、ページ全体の高さや入力欄の
+ * 位置は変わらない。親要素の高さは確保中も自然な値のまま (実測 0) なので、
+ * ウィンドウを大きくして親に高さが戻ったら確保をやめる判定に使える。
+ */
+function ensureChatListHeight() {
+  const chatList = document.querySelector("#chatroom-messages");
+  if (!chatList) return;
+
+  if (!document.querySelector("#kick-scroll-new-chat-height-style")) {
+    const styleElement = document.createElement("style");
+    styleElement.id = "kick-scroll-new-chat-height-style";
+    styleElement.textContent =
+      `#chatroom-messages[${CHAT_FORCED_HEIGHT_ATTRIBUTE}] {` +
+      ` height: ${CHAT_FORCED_HEIGHT_PX}px !important;` +
+      ` min-height: ${CHAT_FORCED_HEIGHT_PX}px !important;` +
+      ` margin-bottom: -${CHAT_FORCED_HEIGHT_PX}px !important; }`;
+    document.head.appendChild(styleElement);
+  }
+
+  if (chatList.hasAttribute(CHAT_FORCED_HEIGHT_ATTRIBUTE)) {
+    const parentHeight = chatList.parentElement?.clientHeight ?? 0;
+    if (parentHeight >= CHAT_RESTORE_PARENT_HEIGHT_PX) {
+      chatList.removeAttribute(CHAT_FORCED_HEIGHT_ATTRIBUTE);
+    }
+    return;
+  }
+
+  if (chatList.clientHeight < CHAT_COLLAPSED_HEIGHT_PX) {
+    chatList.setAttribute(CHAT_FORCED_HEIGHT_ATTRIBUTE, "");
+    // 確保直後に描画される過去の履歴を流さない
+    state.suppressIngestUntil = Date.now() + CHAT_HISTORY_SUPPRESS_MS;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1114,6 +1180,7 @@ function ensureOverlay() {
  * 1秒ごとにページの状態を確認する。
  * - URL が変わっていたら (SPA 遷移) 監視と Canvas を新しいページに合わせる
  * - プレイヤーやチャット欄が作り直されていたら付け直す
+ * - チャット一覧の高さが潰れていたら確保し、戻ったら解除する
  */
 function runWatchdog() {
   if (location.href !== state.currentUrl) {
@@ -1125,6 +1192,7 @@ function runWatchdog() {
   }
   ensureOverlay();
   observeChat();
+  ensureChatListHeight();
 }
 
 // ---------------------------------------------------------------------------
@@ -1361,4 +1429,5 @@ document.addEventListener("keydown", (event) => {
 
 ensureOverlay();
 observeChat();
+ensureChatListHeight();
 setInterval(runWatchdog, 1000);
