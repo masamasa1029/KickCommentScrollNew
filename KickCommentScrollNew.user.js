@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Kickコメントスクロール（新規版）
 // @namespace    masamasa1029.kick-comment-scroll-new
-// @version      0.1.13
+// @version      0.1.14
 // @description  Kick のライブチャットをニコニコ風に動画上へ流す（Canvas 描画）。
 // @author       masamasa1029
 // @match        https://kick.com/*
@@ -746,8 +746,13 @@ function clearAllComments() {
 // チャット欄からの取り込み
 // ---------------------------------------------------------------------------
 
-/** 処理済みの行ノード (同じノードが再び追加されたら二重に流さない) */
-const processedRowNodes = new WeakSet();
+/**
+ * 処理済みの行ノードと、そのときの署名。
+ * 同じノードが同じ内容で再び追加されたら二重に流さない。
+ * 仮想リストがノードを使い回して別コメントに差し替えた場合は、
+ * 署名が変わるので新しいコメントとして扱う。
+ */
+const processedRowSignatures = new WeakMap();
 
 /**
  * data-index + ユーザー名 + 本文 の記録 (行が作り直されて再追加された場合の検出用)。
@@ -768,6 +773,19 @@ const RECENT_INGESTED_LIMIT = 2000;
 const REDELIVERY_WINDOW_MS = 30000;
 
 /**
+ * 一度にこの件数を超える行が追加されたら、履歴の一括描画とみなして流さない。
+ * 通常の新規投稿は1件ずつ、実地で見た再配信も1〜3件だったのに対し、
+ * レイアウト変更やチャット欄の作り直しでは表示範囲の行がまとめて戻る。
+ */
+const HISTORY_BATCH_ROW_LIMIT = 20;
+
+/**
+ * 届いた順序から「届いた時点では末尾だった」とみなすバッチの上限。
+ * 大きいバッチは履歴の作り直しと区別できないため、この例外を使わない。
+ */
+const ARRIVAL_TAIL_BATCH_LIMIT = 8;
+
+/**
  * いまチャット欄の DOM にある行の data-index の最大値を返す。
  * 新規投稿は必ず末尾 (この最大値の位置) に来るので、再配信との切り分けに使う。
  */
@@ -783,9 +801,58 @@ function currentDomMaxIndex() {
   return maxIndex;
 }
 
-/** 行のユーザー名 (行ヘッダーの button の title 属性に入っている)。指紋に使う */
+/**
+ * 行のユーザー名を返す。指紋に使う。
+ * 通常は行ヘッダーの button の title 属性に入っている。
+ * title が無い作りに変わっても、同じ button の表示文字で代用する。
+ */
 function usernameOfRow(rowElement) {
-  return rowElement.querySelector("button[title]")?.getAttribute("title") ?? "";
+  const usernameButton = rowElement.querySelector("button[title]");
+  const title = usernameButton?.getAttribute("title")?.trim();
+  if (title) return title;
+  return usernameButton?.textContent?.trim() ?? "";
+}
+
+/**
+ * その行が「届いた時点では末尾だった」とみなせるか判定する。
+ * MutationObserver のコールバック時点では同じバッチの後続行も DOM に入っているため、
+ * 現在の最大 data-index だけを見ると、本物の連投が末尾でないように見える。
+ * 小さいバッチで、末尾までの連番として届いた行は到着時点の末尾として扱う。
+ * 末尾番号が固定される表示範囲では、新規行が全て同じ最大番号で届く場合もある。
+ */
+function isArrivalTailRow(dataIndexNumber, ingestContext) {
+  if (!Number.isFinite(dataIndexNumber)) return false;
+  const {
+    batchRowCount = 1,
+    batchIndexes = [],
+    domMaxIndex = null,
+    rowPositionInBatch = 0,
+  } = ingestContext ?? {};
+  if (domMaxIndex === null) return false;
+  if (batchRowCount > ARRIVAL_TAIL_BATCH_LIMIT) return false;
+  if (dataIndexNumber === domMaxIndex) return true;
+  if (batchRowCount <= 1) return false;
+  if (batchIndexes.length !== batchRowCount) return false;
+  if (batchIndexes.every((index) => index === domMaxIndex)) return true;
+  const expectedIndex =
+    domMaxIndex - (batchRowCount - 1 - rowPositionInBatch);
+  return (
+    dataIndexNumber === expectedIndex &&
+    batchIndexes.every(
+      (index, position) =>
+        index === domMaxIndex - (batchRowCount - 1 - position),
+    )
+  );
+}
+
+/** data-index 署名を最新として記録し、上限を超えたら古いものから捨てる */
+function rememberIndexSignature(signature) {
+  processedIndexSignatures.delete(signature);
+  processedIndexSignatures.set(signature, true);
+  if (processedIndexSignatures.size > INDEX_SIGNATURE_LIMIT) {
+    const oldestKey = processedIndexSignatures.keys().next().value;
+    processedIndexSignatures.delete(oldestKey);
+  }
 }
 
 /**
@@ -850,13 +917,12 @@ function segmentsSignature(segments) {
 
 /**
  * チャットの行を1件取り込む。
- * 二重に追加された行 (同じノード / 同じ data-index + 同じユーザー + 同じ本文) はここで落とす。
- * 本物の連投は新しい行として届くので、ここには引っかからない。
+ * 同じノード・同じ署名の再追加と、末尾以外へ再配達された行はここで落とす。
+ * ただし新規投稿は表示範囲の末尾番号が固定されるため、同じ人が同じ内容を
+ * 再投稿すると data-index まで一致する。届いた時点で末尾だった行は、
+ * 署名が過去の投稿と一致しても本物の新規投稿として通す。
  */
-function ingestChatRow(rowElement) {
-  if (processedRowNodes.has(rowElement)) return;
-  processedRowNodes.add(rowElement);
-
+function ingestChatRow(rowElement, ingestContext = {}) {
   const bodySpan = findBodySpan(rowElement);
   if (!bodySpan) return; // 本文が無い行 (区切り行など) は対象外
 
@@ -875,27 +941,32 @@ function ingestChatRow(rowElement) {
   if (!hasContent) return;
 
   const dataIndex = rowElement.getAttribute("data-index");
+  const dataIndexNumber = dataIndex === null ? NaN : Number(dataIndex);
+  const username = usernameOfRow(rowElement);
+  const bodySignature = segmentsSignature(segments);
+  const signature = `${dataIndex}|${username}|${bodySignature}`;
+  const arrivalTail = isArrivalTailRow(dataIndexNumber, ingestContext);
+
+  if (processedRowSignatures.get(rowElement) === signature) return;
+  processedRowSignatures.set(rowElement, signature);
+
   if (dataIndex !== null) {
-    const signature = `${dataIndex}|${usernameOfRow(rowElement)}|${segmentsSignature(segments)}`;
-    if (processedIndexSignatures.has(signature)) return;
-    processedIndexSignatures.set(signature, true);
-    if (processedIndexSignatures.size > INDEX_SIGNATURE_LIMIT) {
-      const oldestKey = processedIndexSignatures.keys().next().value;
-      processedIndexSignatures.delete(oldestKey);
-    }
+    if (processedIndexSignatures.has(signature) && !arrivalTail) return;
+    rememberIndexSignature(signature);
   }
 
   // 行の再配信対策: 同じ指紋 (ユーザー名 + 本文) が短時間に再び届いたとき、
-  // それがリストの末尾 (＝新規投稿の位置) でなければ、行の作り直しによる
-  // 再配信とみなして落とす。実地ログで、同じコメントが index を少しずつ
-  // ずらしながら (例: 299 → 298 → 282) 何度も再配達されることを確認済み。
-  // 本物の連投は末尾の新規行として届くので、ここには引っかからない。
-  const fingerprint = `${usernameOfRow(rowElement)}\n${segmentsSignature(segments)}`;
+  // それが届いた時点の末尾でなければ、行の作り直しによる再配信とみなして落とす。
+  // 実地ログで、同じコメントが index を少しずつずらしながら
+  // (例: 299 → 298 → 282) 何度も再配達されることを確認済み。
+  const fingerprint = `${username}\n${bodySignature}`;
   const ingestNow = Date.now();
+  const isHistoryBatch =
+    (ingestContext.batchRowCount ?? 1) > HISTORY_BATCH_ROW_LIMIT;
 
-  // チャット一覧の高さを確保した直後は、過去の履歴が一括で描画される。
-  // それらを流さないよう、記録だけして取り込まない (ensureChatListHeight 参照)。
-  if (ingestNow < state.suppressIngestUntil) {
+  // チャット一覧の高さを確保した直後や、履歴が一括で描画されたときは、
+  // 過去の行を流さないよう、記録だけして取り込まない。
+  if (ingestNow < state.suppressIngestUntil || isHistoryBatch) {
     recentIngestedFingerprints.set(fingerprint, {
       dataIndex,
       lastAt: ingestNow,
@@ -907,16 +978,13 @@ function ingestChatRow(rowElement) {
   if (
     previousIngest &&
     ingestNow - previousIngest.lastAt <= REDELIVERY_WINDOW_MS &&
-    dataIndex !== null
+    dataIndex !== null &&
+    !arrivalTail
   ) {
-    const domMaxIndex = currentDomMaxIndex();
-    if (domMaxIndex !== null && Number(dataIndex) < domMaxIndex) {
-      // 再配信が続く間は記録を新しく保ち、連鎖する再配信も防ぎ続ける
-      previousIngest.dataIndex = dataIndex;
-      previousIngest.lastAt = ingestNow;
-      return;
-    }
-    // 末尾の新規行として届いたものは本物の連投とみなして通す
+    // 再配信が続く間は記録を新しく保ち、連鎖する再配信も防ぎ続ける
+    previousIngest.dataIndex = dataIndex;
+    previousIngest.lastAt = ingestNow;
+    return;
   }
   recentIngestedFingerprints.set(fingerprint, {
     dataIndex,
@@ -935,15 +1003,25 @@ function ingestChatRow(rowElement) {
   startDrawLoop();
 }
 
-/** 追加されたノードの中からチャット行を集める */
+/**
+ * 追加されたノードの中からチャット行を集める。
+ * 行の中身だけが後から追加された場合は、その行自体も候補に入れる。
+ * 完成前に取りこぼした行を、中身が揃った時点で拾い直すため。
+ */
 function collectChatRows(node, rows) {
   if (node.nodeType !== 1) return;
   if (node.hasAttribute?.("data-index")) {
     rows.push(node);
     return;
   }
-  for (const row of node.querySelectorAll?.("[data-index]") ?? []) {
-    rows.push(row);
+  const descendantRows = node.querySelectorAll?.("[data-index]") ?? [];
+  if (descendantRows.length > 0) {
+    for (const row of descendantRows) rows.push(row);
+    return;
+  }
+  const ancestorRow = node.closest?.("[data-index]");
+  if (ancestorRow && state.chatRoot?.contains(ancestorRow)) {
+    rows.push(ancestorRow);
   }
 }
 
@@ -963,11 +1041,25 @@ function observeChat() {
   state.chatObserver?.disconnect();
   state.chatRoot = chatRoot;
   state.chatObserver = new MutationObserver((records) => {
-    const rows = [];
+    const collectedRows = [];
     for (const record of records) {
-      for (const node of record.addedNodes) collectChatRows(node, rows);
+      for (const node of record.addedNodes) {
+        collectChatRows(node, collectedRows);
+      }
     }
-    for (const row of rows) ingestChatRow(row);
+    const rows = [...new Set(collectedRows)];
+    const batchIndexes = rows.map((row) =>
+      Number(row.getAttribute("data-index")),
+    );
+    const domMaxIndex = currentDomMaxIndex();
+    rows.forEach((row, rowPositionInBatch) => {
+      ingestChatRow(row, {
+        batchRowCount: rows.length,
+        batchIndexes,
+        domMaxIndex,
+        rowPositionInBatch,
+      });
+    });
   });
   state.chatObserver.observe(chatRoot, { childList: true, subtree: true });
 }
