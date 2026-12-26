@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Kickコメントスクロール（新規版）
 // @namespace    masamasa1029.kick-comment-scroll-new
-// @version      0.1.15
+// @version      0.1.16
 // @description  Kick のライブチャットをニコニコ風に動画上へ流す（Canvas 描画）。
 // @author       masamasa1029
 // @match        https://kick.com/*
@@ -51,6 +51,32 @@ const DEFAULT_SETTINGS = {
 /** 現在有効な設定 (読み込み時に保存値で上書きされる) */
 let settings = { ...DEFAULT_SETTINGS };
 
+/** 設定値を取りうる範囲に丸める (保存値とフォーム入力の両方に使う) */
+function normalizeSettings() {
+  if (settings.laneMode !== "top" && settings.laneMode !== "spread") {
+    settings.laneMode = DEFAULT_SETTINGS.laneMode;
+  }
+  if (
+    settings.overflowMode !== "wait" &&
+    settings.overflowMode !== "overlap" &&
+    settings.overflowMode !== "drop"
+  ) {
+    settings.overflowMode = DEFAULT_SETTINGS.overflowMode;
+  }
+  settings.fontFamily =
+    String(settings.fontFamily)
+      .replace(/[\u0000-\u001f\u007f]/g, "")
+      .trim()
+      .slice(0, 100) || DEFAULT_SETTINGS.fontFamily;
+  settings.fontSize = Math.min(120, Math.max(8, settings.fontSize));
+  settings.opacity = Math.min(1, Math.max(0, settings.opacity));
+  settings.durationSec = Math.min(30, Math.max(0.5, settings.durationSec));
+  settings.overflowGraceSec = Math.min(5, Math.max(0, settings.overflowGraceSec));
+  settings.outlineWidth = Math.min(20, Math.max(0, settings.outlineWidth));
+  settings.imageScale = Math.min(4, Math.max(0.1, settings.imageScale));
+  settings.canvasMaxWidth = Math.max(0, settings.canvasMaxWidth);
+}
+
 /**
  * 保存済み設定を GM ストレージから読み込む。
  * 型が合わない項目は初期値のままにして、壊れた保存値で止まらないようにする。
@@ -65,6 +91,7 @@ function loadSettings() {
       if (typeof saved[key] !== typeof DEFAULT_SETTINGS[key]) continue;
       settings[key] = saved[key];
     }
+    normalizeSettings();
   } catch (error) {
     console.warn("[KickScrollNew] 設定の読み込みに失敗:", error);
   }
@@ -87,6 +114,7 @@ const state = {
   canvasCssHeight: 0,
   canvasScale: 1, // バッキングストア / CSS サイズ の倍率
   resizeObserver: null,
+  resizeObservedVideo: null,
   chatRoot: null, // 監視中のチャット欄要素
   chatObserver: null,
   suppressIngestUntil: 0, // この時刻までは行を取り込まない (履歴の一括描画対策)
@@ -215,7 +243,6 @@ function getAnimationEntry(imageUrl) {
   };
   animationCache.set(imageUrl, entry);
   decodeAnimation(imageUrl, entry);
-  enforceAnimationCacheLimit();
   return entry;
 }
 
@@ -260,7 +287,7 @@ async function decodeAnimation(imageUrl, entry) {
     entry.totalDurationMs = totalDurationMs;
     entry.status = "ready";
     enforceAnimationCacheLimit();
-  } catch (error) {
+  } catch {
     entry.status = "failed";
     // デコードできない場合は静止画に切り替えるため、枠へ焼き直させる
     markSpritesForRebuild(imageUrl);
@@ -329,19 +356,15 @@ function currentAnimationFrame(entry, nowMs) {
 /** 計測専用の Canvas コンテキスト。フォントを変えたらキャッシュは無効になる */
 const measureContext = document.createElement("canvas").getContext("2d");
 const textWidthCache = new Map();
-let measureFontKey = "";
-
-function currentFontKey() {
-  return `${settings.fontFamily}/${settings.fontSize}px`;
-}
+let measureFontSpec = "";
 
 /** テキストの描画幅を測る (同じ文字列はキャッシュから返す) */
 function measureTextWidth(text) {
-  const fontKey = currentFontKey();
-  if (fontKey !== measureFontKey) {
-    measureFontKey = fontKey;
+  const fontSpec = currentFontSpec();
+  if (fontSpec !== measureFontSpec) {
+    measureFontSpec = fontSpec;
     textWidthCache.clear();
-    measureContext.font = currentFontSpec();
+    measureContext.font = fontSpec;
   }
   let width = textWidthCache.get(text);
   if (width === undefined) {
@@ -371,7 +394,12 @@ function createComment(segments) {
     parts: [],
     sprite: null,
     spriteDirty: true,
-    usesImages: new Set(),
+    spritePadding: 0,
+    usesImages: new Set(
+      segments
+        .filter((segment) => segment.type === "image")
+        .map((segment) => segment.src),
+    ),
     animationEntries: new Set(),
     width: 0, // コメント全体の幅 (CSS px)
     positionX: 0, // 左端の現在位置 (CSS px)
@@ -379,21 +407,18 @@ function createComment(segments) {
     laneIndex: -1,
     queuedAt: performance.now(), // 待ち行列に入った時刻 (猶予の判定用)
   };
-  for (const segment of segments) {
-    if (segment.type === "image") comment.usesImages.add(segment.src);
-  }
   return comment;
+}
+
+/** 画像が絡む境目に空ける隙間の幅 (フォントサイズの15%、最低2px) */
+function segmentGapWidth() {
+  return Math.max(2, settings.fontSize * 0.15);
 }
 
 /**
  * 部品列の配置 (幅と並び) を計算する。
  * 画像の比率は読み込み後に変わることがあるので、スプライト生成のたびに計算し直す。
  */
-/** 画像が絡む境目に空ける隙間の幅 (フォントサイズの15%、最低2px)。旧版と同じルール */
-function segmentGapWidth() {
-  return Math.max(2, settings.fontSize * 0.15);
-}
-
 function layoutCommentParts(comment) {
   const parts = [];
   let offsetX = 0;
@@ -401,7 +426,6 @@ function layoutCommentParts(comment) {
   let previousSegment = null;
   for (const segment of comment.segments) {
     if (offsetX >= MAX_SPRITE_WIDTH) break;
-    if (segment.type === "image" && !settings.showImages) continue;
     // 画像が絡む境目には隙間を空ける (テキスト同士の境目には空けない)
     if (
       previousSegment &&
@@ -411,7 +435,7 @@ function layoutCommentParts(comment) {
     }
     if (segment.type === "text") {
       const width = measureTextWidth(segment.text);
-      parts.push({ segment, offsetX, width });
+      parts.push({ segment, offsetX, width, animationEntry: null });
       offsetX += width;
     } else {
       const entry = getImageEntry(segment.src);
@@ -422,13 +446,14 @@ function layoutCommentParts(comment) {
           segment: { type: "text", text: segment.name },
           offsetX,
           width,
+          animationEntry: null,
         });
         offsetX += width;
         previousSegment = segment;
         continue;
       }
       const width = imageHeight * imageAspectRatio(entry);
-      parts.push({ segment, offsetX, width });
+      parts.push({ segment, offsetX, width, animationEntry: null });
       offsetX += width;
     }
     previousSegment = segment;
@@ -439,8 +464,8 @@ function layoutCommentParts(comment) {
 
 /**
  * コメントのスプライトを生成する。
- * 静止画とテキストを焼き込み、動くスタンプの場所には1フレーム目を焼いたうえで、
- * 毎フレーム現在フレームを上描きする (配置情報は parts に残してある)。
+ * テキストと静止画を焼き込み、動くスタンプの場所は空けておく。
+ * 空けた場所には描画ループが現在フレームを直接描く。
  */
 function buildCommentSprite(comment) {
   layoutCommentParts(comment);
@@ -581,45 +606,36 @@ function placePendingComments() {
  *   末尾がいちばん左にあるレーンへ重ねて出す
  */
 function chooseLane(laneLastComments, comment, allowOverlap) {
-  let chosenLane = -1;
-  if (settings.laneMode === "spread") {
+  const laneTail = (lastComment) =>
+    lastComment ? lastComment.positionX + lastComment.width : -Infinity;
+  const chooseSmallestTailLane = (onlyPlaceable) => {
+    let chosenLane = -1;
     let smallestTail = Infinity;
     for (let laneIndex = 0; laneIndex < laneLastComments.length; laneIndex++) {
       const lastComment = laneLastComments[laneIndex];
-      if (!canPlaceInLane(lastComment, comment)) continue;
-      const tail = lastComment
-        ? lastComment.positionX + lastComment.width
-        : -Infinity;
+      if (onlyPlaceable && !canPlaceInLane(lastComment, comment)) continue;
+      const tail = laneTail(lastComment);
       if (tail < smallestTail) {
         smallestTail = tail;
         chosenLane = laneIndex;
       }
     }
+    return chosenLane;
+  };
+
+  if (settings.laneMode === "spread") {
+    const chosenLane = chooseSmallestTailLane(true);
+    if (chosenLane >= 0 || !allowOverlap) return chosenLane;
   } else {
     for (let laneIndex = 0; laneIndex < laneLastComments.length; laneIndex++) {
       if (canPlaceInLane(laneLastComments[laneIndex], comment)) {
-        chosenLane = laneIndex;
-        break;
+        return laneIndex;
       }
     }
+    if (!allowOverlap) return -1;
   }
-  if (chosenLane >= 0 || !allowOverlap) {
-    return chosenLane;
-  }
-  // 「重ねて流す」: 衝突判定を無視して、前のコメントの末尾が
-  // いちばん左にある (＝最も進んでいる) レーンを選ぶ。
-  let smallestTail = Infinity;
-  for (let laneIndex = 0; laneIndex < laneLastComments.length; laneIndex++) {
-    const lastComment = laneLastComments[laneIndex];
-    const tail = lastComment
-      ? lastComment.positionX + lastComment.width
-      : -Infinity;
-    if (tail < smallestTail) {
-      smallestTail = tail;
-      chosenLane = laneIndex;
-    }
-  }
-  return chosenLane;
+  // 「重ねて流す」: 衝突判定を無視して、最も進んでいるレーンを選ぶ
+  return chooseSmallestTailLane(false);
 }
 
 /** 描画ループを開始する (既に回っていたら何もしない) */
@@ -690,10 +706,12 @@ function drawFrame(nowMs) {
   context.clearRect(0, 0, state.canvasCssWidth, state.canvasCssHeight);
   context.globalAlpha = settings.opacity;
   const heightPerLane = laneHeightPx();
+  const imageHeight = imageDisplayHeight();
+  const imageTopOffset = (heightPerLane - imageHeight) / 2;
   for (const comment of state.activeComments) {
     if (!comment.sprite) continue;
     const drawY = comment.laneIndex * heightPerLane;
-    const drawX = comment.positionX - (comment.spritePadding ?? 0);
+    const drawX = comment.positionX - comment.spritePadding;
     context.drawImage(
       comment.sprite,
       drawX,
@@ -704,8 +722,7 @@ function drawFrame(nowMs) {
     // 動くスタンプの枠には、現在フレーム (無ければ読み込み中の静止画) を描く
     for (const part of comment.parts) {
       if (!part.animationEntry) continue;
-      const imageHeight = imageDisplayHeight();
-      const imageTop = drawY + (heightPerLane - imageHeight) / 2;
+      const imageTop = drawY + imageTopOffset;
       const drawX = comment.positionX + part.offsetX;
       const frame = currentAnimationFrame(part.animationEntry, nowMs);
       if (frame) {
@@ -759,23 +776,19 @@ const processedRowSignatures = new WeakMap();
  * data-index は使い回される位置番号なので、ユーザー名を含めないと
  * 「別の人が同じスタンプを送っただけ」の新規投稿まで巻き添えで落としてしまう。
  */
-const processedIndexSignatures = new Map();
+const processedIndexSignatures = new Set();
 const INDEX_SIGNATURE_LIMIT = 600;
 
-/**
- * 最近取り込んだコメントの指紋 (ユーザー名 + 本文) の記録。
- * 行の再配信対策に使う: { dataIndex, lastAt }
- */
+/** 最近取り込んだコメントの指紋 (ユーザー名 + 本文) と、最後に見た時刻 */
 const recentIngestedFingerprints = new Map();
 const RECENT_INGESTED_LIMIT = 2000;
 
-/** 再配信とみなす時間窓 (ミリ秒)。この間に同じ指紋が末尾以外へ再び届いたら落とす */
+/** 再配信とみなす時間窓 (ミリ秒) */
 const REDELIVERY_WINDOW_MS = 30000;
 
 /**
  * 一度にこの件数を超える行が追加されたら、履歴の一括描画とみなして流さない。
- * 通常の新規投稿は1件ずつ、実地で見た再配信も1〜3件だったのに対し、
- * レイアウト変更やチャット欄の作り直しでは表示範囲の行がまとめて戻る。
+ * レイアウト変更やチャット欄の作り直しでは表示範囲の行がまとめて戻るため。
  */
 const HISTORY_BATCH_ROW_LIMIT = 20;
 
@@ -824,10 +837,20 @@ function isArrivalTailRow(dataIndexNumber, ingestContext) {
 /** data-index 署名を最新として記録し、上限を超えたら古いものから捨てる */
 function rememberIndexSignature(signature) {
   processedIndexSignatures.delete(signature);
-  processedIndexSignatures.set(signature, true);
+  processedIndexSignatures.add(signature);
   if (processedIndexSignatures.size > INDEX_SIGNATURE_LIMIT) {
     const oldestKey = processedIndexSignatures.keys().next().value;
     processedIndexSignatures.delete(oldestKey);
+  }
+}
+
+/** 指紋を最新として記録し、上限を超えたら古いものから捨てる */
+function rememberFingerprint(fingerprint, seenAt) {
+  recentIngestedFingerprints.delete(fingerprint);
+  recentIngestedFingerprints.set(fingerprint, seenAt);
+  if (recentIngestedFingerprints.size > RECENT_INGESTED_LIMIT) {
+    const oldestKey = recentIngestedFingerprints.keys().next().value;
+    recentIngestedFingerprints.delete(oldestKey);
   }
 }
 
@@ -876,7 +899,7 @@ function extractSegments(bodySpan) {
     if (segment.type === "text" && last?.type === "text") {
       last.text += segment.text;
     } else {
-      merged.push({ ...segment });
+      merged.push(segment);
     }
   }
   return merged;
@@ -917,19 +940,17 @@ function ingestChatRow(rowElement, ingestContext = {}) {
   if (!hasContent) return;
 
   const dataIndex = rowElement.getAttribute("data-index");
-  const dataIndexNumber = dataIndex === null ? NaN : Number(dataIndex);
+  if (dataIndex === null) return;
   const username = usernameOfRow(rowElement);
   const bodySignature = segmentsSignature(segments);
   const signature = `${dataIndex}|${username}|${bodySignature}`;
-  const arrivalTail = isArrivalTailRow(dataIndexNumber, ingestContext);
+  const arrivalTail = isArrivalTailRow(Number(dataIndex), ingestContext);
 
   if (processedRowSignatures.get(rowElement) === signature) return;
   processedRowSignatures.set(rowElement, signature);
 
-  if (dataIndex !== null) {
-    if (processedIndexSignatures.has(signature) && !arrivalTail) return;
-    rememberIndexSignature(signature);
-  }
+  if (processedIndexSignatures.has(signature) && !arrivalTail) return;
+  rememberIndexSignature(signature);
 
   // 行の再配信対策: 同じ指紋 (ユーザー名 + 本文) が短時間に再び届いたとき、
   // 1件だけ末尾へ追加された行でなければ、行の作り直しによる再配信とみなして落とす。
@@ -943,33 +964,21 @@ function ingestChatRow(rowElement, ingestContext = {}) {
   // チャット一覧の高さを確保した直後や、履歴が一括で描画されたときは、
   // 過去の行を流さないよう、記録だけして取り込まない。
   if (ingestNow < state.suppressIngestUntil || isHistoryBatch) {
-    recentIngestedFingerprints.set(fingerprint, {
-      dataIndex,
-      lastAt: ingestNow,
-    });
+    rememberFingerprint(fingerprint, ingestNow);
     return;
   }
 
-  const previousIngest = recentIngestedFingerprints.get(fingerprint);
+  const previousIngestAt = recentIngestedFingerprints.get(fingerprint);
   if (
-    previousIngest &&
-    ingestNow - previousIngest.lastAt <= REDELIVERY_WINDOW_MS &&
-    dataIndex !== null &&
+    previousIngestAt !== undefined &&
+    ingestNow - previousIngestAt <= REDELIVERY_WINDOW_MS &&
     !arrivalTail
   ) {
     // 再配信が続く間は記録を新しく保ち、連鎖する再配信も防ぎ続ける
-    previousIngest.dataIndex = dataIndex;
-    previousIngest.lastAt = ingestNow;
+    rememberFingerprint(fingerprint, ingestNow);
     return;
   }
-  recentIngestedFingerprints.set(fingerprint, {
-    dataIndex,
-    lastAt: ingestNow,
-  });
-  if (recentIngestedFingerprints.size > RECENT_INGESTED_LIMIT) {
-    const oldestKey = recentIngestedFingerprints.keys().next().value;
-    recentIngestedFingerprints.delete(oldestKey);
-  }
+  rememberFingerprint(fingerprint, ingestNow);
 
   state.pendingComments.push(createComment(segments));
   if (state.pendingComments.length > PENDING_LIMIT) {
@@ -986,16 +995,16 @@ function ingestChatRow(rowElement, ingestContext = {}) {
  */
 function collectChatRows(node, rows) {
   if (node.nodeType !== 1) return;
-  if (node.hasAttribute?.("data-index")) {
+  if (node.hasAttribute("data-index")) {
     rows.push(node);
     return;
   }
-  const descendantRows = node.querySelectorAll?.("[data-index]") ?? [];
+  const descendantRows = node.querySelectorAll("[data-index]");
   if (descendantRows.length > 0) {
     for (const row of descendantRows) rows.push(row);
     return;
   }
-  const ancestorRow = node.closest?.("[data-index]");
+  const ancestorRow = node.closest("[data-index]");
   if (ancestorRow && state.chatRoot?.contains(ancestorRow)) {
     rows.push(ancestorRow);
   }
@@ -1153,7 +1162,7 @@ function findMainVideo() {
 /** Canvas を動画の親要素へ差し込み、動画の表示位置にぴったり重ねる */
 function attachCanvasToVideo(video) {
   const parent = video.parentElement;
-  if (!parent) return false;
+  if (!parent) return;
   if (!state.canvas) {
     state.canvas = document.createElement("canvas");
     state.canvasContext = state.canvas.getContext("2d");
@@ -1167,13 +1176,14 @@ function attachCanvasToVideo(video) {
   state.videoElement = video;
   syncCanvasGeometry();
   watchVideoResize(video);
-  return true;
 }
 
 /** 動画要素の大きさ変化を ResizeObserver で追う */
 function watchVideoResize(video) {
-  if (state.resizeObserver) state.resizeObserver.disconnect();
+  if (state.resizeObserver && state.resizeObservedVideo === video) return;
+  state.resizeObserver?.disconnect();
   state.resizeObserver = new ResizeObserver(() => syncCanvasGeometry());
+  state.resizeObservedVideo = video;
   state.resizeObserver.observe(video);
 }
 
@@ -1188,11 +1198,6 @@ function syncCanvasGeometry() {
   const cssHeight = video.clientHeight;
   if (cssWidth <= 0 || cssHeight <= 0) return;
 
-  state.canvas.style.left = `${video.offsetLeft}px`;
-  state.canvas.style.top = `${video.offsetTop}px`;
-  state.canvas.style.width = `${cssWidth}px`;
-  state.canvas.style.height = `${cssHeight}px`;
-
   let scale = window.devicePixelRatio || 1;
   if (settings.canvasMaxWidth > 0) {
     const maxScale = settings.canvasMaxWidth / cssWidth;
@@ -1200,6 +1205,26 @@ function syncCanvasGeometry() {
   }
   const backingWidth = Math.max(1, Math.round(cssWidth * scale));
   const backingHeight = Math.max(1, Math.round(cssHeight * scale));
+  const left = `${video.offsetLeft}px`;
+  const top = `${video.offsetTop}px`;
+  const width = `${cssWidth}px`;
+  const height = `${cssHeight}px`;
+  const geometryUnchanged =
+    state.canvasCssWidth === cssWidth &&
+    state.canvasCssHeight === cssHeight &&
+    state.canvas.width === backingWidth &&
+    state.canvas.height === backingHeight &&
+    state.canvas.style.left === left &&
+    state.canvas.style.top === top &&
+    state.canvas.style.width === width &&
+    state.canvas.style.height === height;
+  if (geometryUnchanged) return;
+
+  state.canvas.style.left = left;
+  state.canvas.style.top = top;
+  state.canvas.style.width = width;
+  state.canvas.style.height = height;
+
   const sizeChanged =
     state.canvas.width !== backingWidth ||
     state.canvas.height !== backingHeight;
@@ -1316,8 +1341,9 @@ const SETTING_FIELDS = [
 let settingsPanel = null;
 const settingsInputs = new Map();
 
-/** 設定パネルを組み立てる (初回だけ作り、開閉は表示切り替えで使い回す) */
+/** 設定パネルを組み立てる (開閉は表示切り替えで使い回す) */
 function buildSettingsPanel() {
+  settingsInputs.clear();
   const panel = document.createElement("div");
   panel.style.cssText = [
     "position:fixed",
@@ -1429,29 +1455,7 @@ function readSettingsForm() {
       settings[field.key] = input.value;
     }
   }
-  // 取りうる範囲に丸める
-  if (settings.laneMode !== "top" && settings.laneMode !== "spread") {
-    settings.laneMode = DEFAULT_SETTINGS.laneMode;
-  }
-  if (
-    settings.overflowMode !== "wait" &&
-    settings.overflowMode !== "overlap" &&
-    settings.overflowMode !== "drop"
-  ) {
-    settings.overflowMode = DEFAULT_SETTINGS.overflowMode;
-  }
-  settings.fontFamily =
-    String(settings.fontFamily)
-      .replace(/[\u0000-\u001f\u007f]/g, "")
-      .trim()
-      .slice(0, 100) || DEFAULT_SETTINGS.fontFamily;
-  settings.fontSize = Math.min(120, Math.max(8, settings.fontSize));
-  settings.opacity = Math.min(1, Math.max(0, settings.opacity));
-  settings.durationSec = Math.min(30, Math.max(0.5, settings.durationSec));
-  settings.overflowGraceSec = Math.min(5, Math.max(0, settings.overflowGraceSec));
-  settings.outlineWidth = Math.min(20, Math.max(0, settings.outlineWidth));
-  settings.imageScale = Math.min(4, Math.max(0.1, settings.imageScale));
-  settings.canvasMaxWidth = Math.max(0, settings.canvasMaxWidth);
+  normalizeSettings();
 }
 
 /** 設定を画面へ反映する (表示中のコメントは作り直しになるので消す) */
@@ -1463,7 +1467,7 @@ function applySettings() {
 
 /** 設定パネルの開閉。引数なしならトグル */
 function toggleSettingsPanel(forceState) {
-  if (!settingsPanel) settingsPanel = buildSettingsPanel();
+  if (!settingsPanel?.isConnected) settingsPanel = buildSettingsPanel();
   const willShow =
     forceState !== undefined
       ? forceState
