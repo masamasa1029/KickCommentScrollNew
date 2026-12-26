@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Kickコメントスクロール（新規版）
 // @namespace    masamasa1029.kick-comment-scroll-new
-// @version      0.1.14
+// @version      0.1.15
 // @description  Kick のライブチャットをニコニコ風に動画上へ流す（Canvas 描画）。
 // @author       masamasa1029
 // @match        https://kick.com/*
@@ -780,12 +780,6 @@ const REDELIVERY_WINDOW_MS = 30000;
 const HISTORY_BATCH_ROW_LIMIT = 20;
 
 /**
- * 届いた順序から「届いた時点では末尾だった」とみなすバッチの上限。
- * 大きいバッチは履歴の作り直しと区別できないため、この例外を使わない。
- */
-const ARRIVAL_TAIL_BATCH_LIMIT = 8;
-
-/**
  * いまチャット欄の DOM にある行の data-index の最大値を返す。
  * 新規投稿は必ず末尾 (この最大値の位置) に来るので、再配信との切り分けに使う。
  */
@@ -814,35 +808,17 @@ function usernameOfRow(rowElement) {
 }
 
 /**
- * その行が「届いた時点では末尾だった」とみなせるか判定する。
- * MutationObserver のコールバック時点では同じバッチの後続行も DOM に入っているため、
- * 現在の最大 data-index だけを見ると、本物の連投が末尾でないように見える。
- * 小さいバッチで、末尾までの連番として届いた行は到着時点の末尾として扱う。
- * 末尾番号が固定される表示範囲では、新規行が全て同じ最大番号で届く場合もある。
+ * その行を本物の新規投稿として扱えるか判定する。
+ * 1件だけ末尾へ追加された行は、過去と同じ署名でも再投稿として通す。
+ * 複数行のバッチは、コメントが多いときに仮想リストが末尾付近を
+ * 連番で作り直す場合と区別できないため、この例外を使わない。
+ * 2026-12-26 の実地プローブでは、20秒で追加された137行のうち
+ * 129行が末尾までの連番バッチで、その大半が既出コメントだった。
  */
 function isArrivalTailRow(dataIndexNumber, ingestContext) {
   if (!Number.isFinite(dataIndexNumber)) return false;
-  const {
-    batchRowCount = 1,
-    batchIndexes = [],
-    domMaxIndex = null,
-    rowPositionInBatch = 0,
-  } = ingestContext ?? {};
-  if (domMaxIndex === null) return false;
-  if (batchRowCount > ARRIVAL_TAIL_BATCH_LIMIT) return false;
-  if (dataIndexNumber === domMaxIndex) return true;
-  if (batchRowCount <= 1) return false;
-  if (batchIndexes.length !== batchRowCount) return false;
-  if (batchIndexes.every((index) => index === domMaxIndex)) return true;
-  const expectedIndex =
-    domMaxIndex - (batchRowCount - 1 - rowPositionInBatch);
-  return (
-    dataIndexNumber === expectedIndex &&
-    batchIndexes.every(
-      (index, position) =>
-        index === domMaxIndex - (batchRowCount - 1 - position),
-    )
-  );
+  const { batchRowCount = 1, domMaxIndex = null } = ingestContext ?? {};
+  return batchRowCount === 1 && dataIndexNumber === domMaxIndex;
 }
 
 /** data-index 署名を最新として記録し、上限を超えたら古いものから捨てる */
@@ -919,7 +895,7 @@ function segmentsSignature(segments) {
  * チャットの行を1件取り込む。
  * 同じノード・同じ署名の再追加と、末尾以外へ再配達された行はここで落とす。
  * ただし新規投稿は表示範囲の末尾番号が固定されるため、同じ人が同じ内容を
- * 再投稿すると data-index まで一致する。届いた時点で末尾だった行は、
+ * 再投稿すると data-index まで一致する。1件だけ末尾へ追加された行は、
  * 署名が過去の投稿と一致しても本物の新規投稿として通す。
  */
 function ingestChatRow(rowElement, ingestContext = {}) {
@@ -956,7 +932,7 @@ function ingestChatRow(rowElement, ingestContext = {}) {
   }
 
   // 行の再配信対策: 同じ指紋 (ユーザー名 + 本文) が短時間に再び届いたとき、
-  // それが届いた時点の末尾でなければ、行の作り直しによる再配信とみなして落とす。
+  // 1件だけ末尾へ追加された行でなければ、行の作り直しによる再配信とみなして落とす。
   // 実地ログで、同じコメントが index を少しずつずらしながら
   // (例: 299 → 298 → 282) 何度も再配達されることを確認済み。
   const fingerprint = `${username}\n${bodySignature}`;
@@ -1048,18 +1024,13 @@ function observeChat() {
       }
     }
     const rows = [...new Set(collectedRows)];
-    const batchIndexes = rows.map((row) =>
-      Number(row.getAttribute("data-index")),
-    );
     const domMaxIndex = currentDomMaxIndex();
-    rows.forEach((row, rowPositionInBatch) => {
+    for (const row of rows) {
       ingestChatRow(row, {
         batchRowCount: rows.length,
-        batchIndexes,
         domMaxIndex,
-        rowPositionInBatch,
       });
-    });
+    }
   });
   state.chatObserver.observe(chatRoot, { childList: true, subtree: true });
 }
