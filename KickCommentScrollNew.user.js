@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Kickコメントスクロール（新規版）
 // @namespace    masamasa1029.kick-comment-scroll-new
-// @version      0.1.16
+// @version      0.1.17
 // @description  Kick のライブチャットをニコニコ風に動画上へ流す（Canvas 描画）。
 // @author       masamasa1029
 // @match        https://kick.com/*
@@ -41,7 +41,7 @@ const DEFAULT_SETTINGS = {
   imageScale: 1, // 画像の大きさ (倍率)
   canvasMaxWidth: 1920, // Canvas 最大幅 (0 = 無制限)
   laneCount: "", // レーン数 (空欄 = 自動)。数値が入ればその値を使う
-  laneMode: "top", // レーン配置モード: "top" = 上から優先 / "spread" = 均等にばらける
+  laneMode: "top", // レーン配置モード: "top" = 上から優先 / "spread" = 均等にばらける / "sequential" = 上から順番
   overflowMode: "wait", // レーンが埋まっているとき: "wait" = 空くまで待つ / "overlap" = 重ねて流す / "drop" = 捨てる
   overflowGraceSec: 2, // "overlap" / "drop" で、処分する前に空きを待つ猶予 (秒)
   showImages: true, // 画像 (エモート) を表示
@@ -53,7 +53,11 @@ let settings = { ...DEFAULT_SETTINGS };
 
 /** 設定値を取りうる範囲に丸める (保存値とフォーム入力の両方に使う) */
 function normalizeSettings() {
-  if (settings.laneMode !== "top" && settings.laneMode !== "spread") {
+  if (
+    settings.laneMode !== "top" &&
+    settings.laneMode !== "spread" &&
+    settings.laneMode !== "sequential"
+  ) {
     settings.laneMode = DEFAULT_SETTINGS.laneMode;
   }
   if (
@@ -120,6 +124,7 @@ const state = {
   suppressIngestUntil: 0, // この時刻までは行を取り込まない (履歴の一括描画対策)
   activeComments: [], // 画面を流れている最中のコメント
   pendingComments: [], // レーンの空き待ちコメント
+  sequentialNextLaneIndex: 0, // "sequential" モードで次に試すレーン
   animationFrameId: 0, // 0 = 描画ループ停止中
   lastFrameTime: 0,
   currentUrl: location.href,
@@ -602,6 +607,8 @@ function placePendingComments() {
  * - "top" モード: 上から順に探して最初に置けたレーン
  * - "spread" モード: 置けるレーンの中で、前のコメントの末尾が
  *   いちばん左にある (＝最も空いている) レーン。空レーンが最優先になる
+ * - "sequential" モード: 前回置いたレーンの一つ下から順に探し、
+ *   一番下の次は一番上へ戻る。置けないレーンは飛ばす
  * - allowOverlap が true のときは、置けるレーンが無くても
  *   末尾がいちばん左にあるレーンへ重ねて出す
  */
@@ -626,6 +633,18 @@ function chooseLane(laneLastComments, comment, allowOverlap) {
   if (settings.laneMode === "spread") {
     const chosenLane = chooseSmallestTailLane(true);
     if (chosenLane >= 0 || !allowOverlap) return chosenLane;
+  } else if (settings.laneMode === "sequential") {
+    const laneCount = laneLastComments.length;
+    if (laneCount === 0) return -1;
+    const firstLaneIndex = state.sequentialNextLaneIndex % laneCount;
+    for (let offset = 0; offset < laneCount; offset++) {
+      const laneIndex = (firstLaneIndex + offset) % laneCount;
+      if (canPlaceInLane(laneLastComments[laneIndex], comment)) {
+        state.sequentialNextLaneIndex = (laneIndex + 1) % laneCount;
+        return laneIndex;
+      }
+    }
+    if (!allowOverlap) return -1;
   } else {
     for (let laneIndex = 0; laneIndex < laneLastComments.length; laneIndex++) {
       if (canPlaceInLane(laneLastComments[laneIndex], comment)) {
@@ -635,7 +654,12 @@ function chooseLane(laneLastComments, comment, allowOverlap) {
     if (!allowOverlap) return -1;
   }
   // 「重ねて流す」: 衝突判定を無視して、最も進んでいるレーンを選ぶ
-  return chooseSmallestTailLane(false);
+  const overlapLane = chooseSmallestTailLane(false);
+  if (settings.laneMode === "sequential" && overlapLane >= 0) {
+    state.sequentialNextLaneIndex =
+      (overlapLane + 1) % laneLastComments.length;
+  }
+  return overlapLane;
 }
 
 /** 描画ループを開始する (既に回っていたら何もしない) */
@@ -1316,6 +1340,7 @@ const SETTING_FIELDS = [
     options: [
       { value: "top", label: "上から優先" },
       { value: "spread", label: "均等にばらける" },
+      { value: "sequential", label: "上から順番" },
     ],
   },
   {
@@ -1460,6 +1485,7 @@ function readSettingsForm() {
 
 /** 設定を画面へ反映する (表示中のコメントは作り直しになるので消す) */
 function applySettings() {
+  state.sequentialNextLaneIndex = 0;
   clearAllComments();
   textWidthCache.clear();
   syncCanvasGeometry();
